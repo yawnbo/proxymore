@@ -82,6 +82,8 @@ Options:
   -W, --web                   Enable user-friendly web interface
   -T, --tui                   Eenter TUI
   -D, --dump                  Dump all traffics
+      --local-response-rules <FILE>
+                              JSON file with local response rules evaluated before forwarding upstream
   -h, --help                  Print help
   -V, --version               Print version
 ```
@@ -122,6 +124,48 @@ Filter based on MIME types:
 ```sh
 proxymore -m application/json -m application/ld+json
 proxymore -m text/
+```
+
+### Local response rules
+
+For reverse-proxy setups where you want proxymore to answer some requests itself or patch response bodies before returning them, pass a JSON rules file:
+
+```sh
+proxymore https://bingebox.to --local-response-rules rules.json
+```
+
+Rules are evaluated in order. `uri` matches either the full URL or the path/query using glob syntax; if it has no glob characters, proxymore also treats it as a substring match.
+
+Patch an upstream response body with `replacements`:
+
+```json
+[
+  {
+    "method": "GET",
+    "uri": "/_next/static/chunks/3061*.js",
+    "headers": { "cache-control": "no-store" },
+    "replacements": [
+      { "from": "clearLog:!0", "to": "clearLog:!1" }
+    ]
+  }
+]
+```
+
+Or return a fully local response with `body`, `body_file`, or `body_base64`:
+
+```json
+[
+  {
+    "method": "GET",
+    "uri": "/_next/static/chunks/3061*.js",
+    "status": 200,
+    "headers": {
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store"
+    },
+    "body": "console.log('stubbed by proxymore');"
+  }
+]
 ```
 
 ## Known Issues

@@ -8,6 +8,7 @@ use crate::{
 };
 
 use anyhow::{anyhow, Context as _, Result};
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{stream, SinkExt, StreamExt, TryStreamExt};
 use http::{
@@ -29,8 +30,9 @@ use hyper::{
 use hyper_tungstenite::WebSocketStream;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pin_project_lite::pin_project;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Write,
     path::PathBuf,
@@ -60,6 +62,113 @@ type Request = hyper::Request<Incoming>;
 type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
 type TrafficDoneSender = mpsc::UnboundedSender<(usize, u64)>;
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalResponseRule {
+    #[serde(default)]
+    pub method: Option<String>,
+    pub uri: String,
+    #[serde(default)]
+    pub exact: bool,
+    #[serde(default = "default_local_response_status")]
+    pub status: u16,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub body_file: Option<PathBuf>,
+    #[serde(default)]
+    pub body_base64: Option<String>,
+    #[serde(default)]
+    pub replacements: Vec<BodyReplacement>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BodyReplacement {
+    pub from: String,
+    pub to: String,
+}
+
+fn default_local_response_status() -> u16 {
+    200
+}
+
+impl LocalResponseRule {
+    fn is_local_response(&self) -> bool {
+        self.body.is_some()
+            || self.body_file.is_some()
+            || self.body_base64.is_some()
+            || self.replacements.is_empty()
+    }
+
+    fn matches(&self, method: &Method, uri: &str) -> bool {
+        if let Some(expected) = &self.method {
+            if !expected.eq_ignore_ascii_case(method.as_str()) {
+                return false;
+            }
+        }
+
+        let path_and_query = uri.parse::<url::Url>().ok().map(|url| match url.query() {
+            Some(query) => format!("{}?{}", url.path(), query),
+            None => url.path().to_string(),
+        });
+
+        self.matches_value(uri)
+            || path_and_query
+                .as_deref()
+                .map(|value| self.matches_value(value))
+                .unwrap_or(false)
+    }
+
+    fn matches_value(&self, value: &str) -> bool {
+        if self.exact {
+            return value == self.uri;
+        }
+        if glob_match::glob_match(&self.uri, value) {
+            return true;
+        }
+        if !self.uri.contains('*') && !self.uri.contains('?') && !self.uri.contains('[') {
+            value.contains(&self.uri)
+        } else {
+            false
+        }
+    }
+
+    async fn to_response(&self) -> Result<Response> {
+        let mut res = Response::default();
+        *res.status_mut() = StatusCode::from_u16(self.status)
+            .with_context(|| format!("Invalid local response status {}", self.status))?;
+
+        for (name, value) in &self.headers {
+            let name = http::header::HeaderName::from_bytes(name.as_bytes())?;
+            let value = HeaderValue::from_str(value)?;
+            res.headers_mut().append(name, value);
+        }
+
+        let body = if let Some(body) = &self.body {
+            Bytes::from(body.clone())
+        } else if let Some(path) = &self.body_file {
+            Bytes::from(tokio::fs::read(path).await.with_context(|| {
+                format!(
+                    "Failed to read local response body file '{}'",
+                    path.display()
+                )
+            })?)
+        } else if let Some(body_base64) = &self.body_base64 {
+            Bytes::from(base64::engine::general_purpose::STANDARD.decode(body_base64)?)
+        } else {
+            Bytes::new()
+        };
+
+        res.headers_mut().remove(CONTENT_ENCODING);
+        if let Ok(value) = HeaderValue::from_str(&body.len().to_string()) {
+            res.headers_mut().insert(CONTENT_LENGTH, value);
+        }
+        *res.body_mut() = Full::new(body).map_err(|err| anyhow!("{err}")).boxed();
+        Ok(res)
+    }
+}
+
 pub struct ServerBuilder {
     ca: CertificateAuthority,
     reverse_proxy_url: Option<String>,
@@ -67,6 +176,7 @@ pub struct ServerBuilder {
     cert_verification: bool,
     title_filters: Vec<TitleFilter>,
     mime_filters: Vec<String>,
+    local_response_rules: Vec<LocalResponseRule>,
     web: bool,
     print_mode: PrintMode,
 }
@@ -80,6 +190,7 @@ impl ServerBuilder {
             cert_verification: true,
             title_filters: vec![],
             mime_filters: vec![],
+            local_response_rules: vec![],
             web: false,
             print_mode: PrintMode::Markdown,
         }
@@ -109,6 +220,11 @@ impl ServerBuilder {
         self
     }
 
+    pub fn local_response_rules(mut self, local_response_rules: Vec<LocalResponseRule>) -> Self {
+        self.local_response_rules = local_response_rules;
+        self
+    }
+
     pub fn web(mut self, web: bool) -> Self {
         self.web = web;
         self
@@ -130,6 +246,9 @@ impl ServerBuilder {
             self.web,
             temp_dir.display(),
         );
+        if !self.local_response_rules.is_empty() {
+            info!("local_response_rules={:?}", self.local_response_rules);
+        }
         let wreq_client = wreq::Client::builder()
             .emulation(self.emulation)
             .redirect(wreq::redirect::Policy::none())
@@ -141,6 +260,7 @@ impl ServerBuilder {
             reverse_proxy_url: self.reverse_proxy_url,
             title_filters: self.title_filters,
             mime_filters: self.mime_filters,
+            local_response_rules: self.local_response_rules,
             web: self.web,
             state: Arc::new(State::new(self.print_mode)),
             temp_dir,
@@ -154,6 +274,7 @@ pub struct Server {
     reverse_proxy_url: Option<String>,
     title_filters: Vec<TitleFilter>,
     mime_filters: Vec<String>,
+    local_response_rules: Vec<LocalResponseRule>,
     web: bool,
     state: Arc<State>,
     temp_dir: PathBuf,
@@ -281,6 +402,23 @@ impl Server {
                 set_res_body(&mut res, err);
             }
             return Ok(res);
+        }
+
+        if let Some(rule) = self
+            .local_response_rules
+            .iter()
+            .find(|rule| rule.is_local_response() && rule.matches(&method, &uri))
+        {
+            return match rule.to_response().await {
+                Ok(res) => Ok(res),
+                Err(err) => {
+                    error!("Failed to build local response for {method} {uri}: {err}");
+                    let mut res = Response::default();
+                    *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                    set_res_body(&mut res, format!("Local response rule failed: {err}"));
+                    Ok(res)
+                }
+            };
         }
 
         let mut traffic = Traffic::new(&uri, method.as_str());
@@ -948,6 +1086,51 @@ impl Server {
 
         *res.status_mut() = proxy_res_status;
 
+        if let Ok(req_method) = Method::from_bytes(traffic.method.as_bytes()) {
+            if let Some(rule) = self.local_response_rules.iter().find(|rule| {
+                !rule.is_local_response()
+                    && !rule.replacements.is_empty()
+                    && rule.matches(&req_method, &traffic.uri)
+            }) {
+                let body_bytes = match proxy_res.into_body().collect().await {
+                    Ok(collected) => collected.to_bytes(),
+                    Err(_) => {
+                        let mut err_res = Response::default();
+                        *err_res.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+                        set_res_body(&mut err_res, "Failed to buffer response body");
+                        return Ok(err_res);
+                    }
+                };
+                let mut final_body = body_bytes.to_vec();
+                if let Ok(text) = std::str::from_utf8(&body_bytes) {
+                    let mut text = text.to_string();
+                    for replacement in &rule.replacements {
+                        text = text.replace(&replacement.from, &replacement.to);
+                    }
+                    final_body = text.into_bytes();
+                }
+                for (name, value) in &rule.headers {
+                    if let (Ok(name), Ok(value)) = (
+                        http::header::HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(value),
+                    ) {
+                        res.headers_mut().insert(name, value);
+                    }
+                }
+                res.headers_mut().remove(CONTENT_ENCODING);
+                res.headers_mut().remove(CONTENT_LENGTH);
+                if let Ok(value) = HeaderValue::from_str(&final_body.len().to_string()) {
+                    res.headers_mut().insert(CONTENT_LENGTH, value);
+                }
+                traffic.done_res_body(final_body.len() as u64);
+                self.state.add_traffic(traffic).await;
+                *res.body_mut() = Full::new(Bytes::from(final_body))
+                    .map_err(|err| anyhow!("{err}"))
+                    .boxed();
+                return Ok(res);
+            }
+        }
+
         // response time pause for rules
         if matches!(
             rule_action,
@@ -1254,6 +1437,38 @@ fn set_cors_header(res: &mut Response) {
         hyper::header::ACCESS_CONTROL_ALLOW_HEADERS,
         hyper::header::HeaderValue::from_static("Content-Type,Authorization"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_response_rules_json_parses_and_matches_path() {
+        let json = r#"[
+          {
+            "method": "GET",
+            "uri": "/_next/static/chunks/3061*.js",
+            "status": 200,
+            "headers": { "content-type": "application/javascript; charset=utf-8" },
+            "body": "stub"
+          }
+        ]"#;
+        let rules: Vec<LocalResponseRule> = serde_json::from_str(json).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].matches(
+            &Method::GET,
+            "https://bingebox.to/_next/static/chunks/3061.efb693af006c2547.js"
+        ));
+        assert!(rules[0].matches(
+            &Method::GET,
+            "/_next/static/chunks/3061.efb693af006c2547.js"
+        ));
+        assert!(!rules[0].matches(
+            &Method::POST,
+            "https://bingebox.to/_next/static/chunks/3061.efb693af006c2547.js"
+        ));
+    }
 }
 
 fn ndjson_frame<T: Serialize>(head: &T) -> Frame<Bytes> {

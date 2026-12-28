@@ -4,7 +4,7 @@ extern crate log;
 use proxymore::{
     cert::{init_ca, CertificateAuthority},
     filter::parse_title_filters,
-    server::{PrintMode, ServerBuilder, WEB_PREFIX},
+    server::{LocalResponseRule, PrintMode, ServerBuilder, WEB_PREFIX},
     tui,
 };
 
@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
     let emulation = parse_emulation(&cli.emulation)?;
     let title_filters = parse_title_filters(&cli.filters)?;
     let mime_filters: Vec<String> = cli.mime_filters.iter().map(|v| v.to_lowercase()).collect();
+    let local_response_rules = parse_local_response_rules(&cli.local_response_rules)?;
     let listener = TcpListener::bind(SocketAddr::new(ip, port)).await?;
     let is_tui = io::stdout().is_terminal() && (cli.tui || (!cli.dump && !cli.web));
     let is_dump = cli.dump || (!is_tui && !cli.web);
@@ -54,6 +55,7 @@ async fn main() -> Result<()> {
         .emulation(emulation)
         .title_filters(title_filters)
         .mime_filters(mime_filters)
+        .local_response_rules(local_response_rules)
         .web(cli.web)
         .print_mode(print_mode)
         .build();
@@ -101,9 +103,22 @@ struct Cli {
     /// Browser TLS fingerprint emulation (firefox, chrome, safari, edge, opera)
     #[clap(short = 'E', long, value_name = "BROWSER", default_value = "firefox")]
     emulation: String,
+    /// JSON file with local response rules evaluated before forwarding upstream
+    #[clap(long = "local-response-rules", value_name = "FILE")]
+    local_response_rules: Option<PathBuf>,
     /// Reverse proxy url
     #[clap(value_name = "URL")]
     reverse_proxy_url: Option<String>,
+}
+
+fn parse_local_response_rules(path: &Option<PathBuf>) -> Result<Vec<LocalResponseRule>> {
+    let Some(path) = path else {
+        return Ok(vec![]);
+    };
+    let data = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read local response rules '{}'", path.display()))?;
+    serde_json::from_str(&data)
+        .with_context(|| format!("Invalid local response rules JSON '{}'", path.display()))
 }
 
 fn setup_ca(config_dir: &Path) -> Result<CertificateAuthority> {
